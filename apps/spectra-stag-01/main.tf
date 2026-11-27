@@ -158,6 +158,10 @@ module "portal" {
     # missing. A presigned URL would work without a session and make every
     # fetch after the first invisible to the audit log.
     SCREENSHOTS_BUCKET = module.screenshots.bucket_name
+    # The ALB signs the x-amzn-oidc-data header it adds after Cognito auth;
+    # the portal checks that header's `signer` equals this ARN, so a token
+    # minted by any OTHER load balancer in the region is refused.
+    ALB_ARN = local.edge.alb_arn
   }
 }
 
