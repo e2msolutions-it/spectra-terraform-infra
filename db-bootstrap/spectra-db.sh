@@ -41,6 +41,41 @@ ensure_psql() {
     || die "could not install a psql client"
 }
 
+# ---------- TLS to RDS, VERIFIED ----------
+# These scripts connect as the MASTER user, so the server's identity matters
+# more here than anywhere: sslmode=require (what this used before) encrypts but
+# accepts ANY certificate, so anything able to sit between this shell and the
+# database could read the master password and every row (security scan, 30 Nov
+# 2026). verify-full checks the chain against Amazon's RDS CA bundle AND that
+# the certificate names this endpoint - the same check agent-api and the portal
+# make. The bundle is fetched once from Amazon's published truststore and kept
+# beside the user's other Spectra state.
+#
+# DB_TLS_VERIFY=false falls back to sslmode=require, as in the apps: an
+# emergency switch for a broken bundle, never a setting.
+rds_tls() {
+  if [ "${DB_TLS_VERIFY:-true}" = "false" ]; then
+    echo "WARNING: DB_TLS_VERIFY=false - the RDS certificate is NOT being verified" >&2
+    printf 'sslmode=require'
+    return
+  fi
+  local ca="${RDS_CA_BUNDLE:-$HOME/.spectra/rds-global-bundle.pem}"
+  if [ ! -s "$ca" ]; then
+    mkdir -p "$(dirname "$ca")"
+    curl -fsSL --proto '=https' -o "$ca.tmp" \
+      https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+      || { echo "cannot download the RDS CA bundle (set RDS_CA_BUNDLE to a local copy)" >&2; exit 1; }
+    # A captive portal or proxy error page is not a CA bundle.
+    if [ "$(grep -c 'BEGIN CERTIFICATE' "$ca.tmp")" -lt 10 ]; then
+      rm -f "$ca.tmp"
+      echo "the downloaded RDS CA bundle does not look like one - refusing to use it" >&2
+      exit 1
+    fi
+    mv "$ca.tmp" "$ca"
+  fi
+  printf 'sslmode=verify-full sslrootcert=%s' "$ca"
+}
+
 # ---------- discovery: no env vars, no copy-paste ----------
 discover() {
   log "discovering RDS instance '$DB_INSTANCE' in $REGION"
@@ -69,7 +104,7 @@ discover() {
     || die "cannot read master secret (need secretsmanager:GetSecretValue)"
   export PGPASSWORD
 
-  BASE="host=$DB_HOST port=5432 user=$ADMIN_USER sslmode=require"
+  BASE="host=$DB_HOST port=5432 user=$ADMIN_USER $(rds_tls)"
 
   # Fail fast with a clear message rather than a psql timeout.
   timeout 5 bash -c "cat < /dev/null > /dev/tcp/$DB_HOST/5432" 2>/dev/null \

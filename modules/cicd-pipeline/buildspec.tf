@@ -15,8 +15,10 @@ locals {
   # ---------------------------------------------------------------------------
   # CHECKS, RUN BEFORE THE FIRST docker build.
   #
-  # Everything below happens inside ONE postgres:16-alpine container, and that
-  # is the whole trick. It already contains the server AND psql; `apk add
+  # Everything below happens inside ONE postgres:17-alpine container, and that
+  # is the whole trick. 17 because production is RDS PostgreSQL 17 (global-data
+  # db_engine_version); checking SQL against a different major than the one it
+  # runs on is how a planner difference gets past CI. It already contains the server AND psql; `apk add
   # nodejs` gives it the third thing needed, and then node and psql are looking
   # at the same filesystem and the same localhost. The alternative - postgres in
   # a container, node on the build host - means the migration paths node reads
@@ -35,7 +37,9 @@ locals {
   # NO npm install. test/rbac.test.mjs reads the source and asserts on its
   # shape, and test/check-sql.mjs shells out to psql - neither imports a single
   # dependency. So this adds an image pull and a package, not a node_modules
-  # tree, and cannot fail on a registry outage.
+  # tree. The one step that DOES talk to the npm registry is the audit below,
+  # which reads the lockfile and asks for advisories - so an npm outage now
+  # holds a portal deploy, which is the right way round for a security gate.
   #
   # TYPES ARE ALREADY COVERED and deliberately not repeated: the portal's
   # Dockerfile runs next build, which runs a full TypeScript check, so a type
@@ -59,7 +63,7 @@ locals {
     "for f in /tmp/spectra-migrations/0*.sql; do [ \"$(head -c 2 \"$f\")\" = '--' ] || { echo \"ERROR: $f does not start with '--' - truncated in transit\"; exit 1; }; done",
 
     "docker rm -f spectra-check-pg >/dev/null 2>&1 || true",
-    "docker run -d --name spectra-check-pg -e POSTGRES_PASSWORD=check -e POSTGRES_DB=chk -v \"$CODEBUILD_SRC_DIR\":/src:ro -v /tmp/spectra-migrations:/migrations:ro public.ecr.aws/docker/library/postgres:16-alpine",
+    "docker run -d --name spectra-check-pg -e POSTGRES_PASSWORD=check -e POSTGRES_DB=chk -v \"$CODEBUILD_SRC_DIR\":/src:ro -v /tmp/spectra-migrations:/migrations:ro public.ecr.aws/docker/library/postgres:17-alpine",
 
     # `until` rather than `cmd && break`, because under `set -e` a failing
     # command inside an && list ends the build; inside an until CONDITION it is
@@ -67,7 +71,15 @@ locals {
     # a minute with its own logs attached, instead of at the build timeout with
     # nothing to read.
     "n=0; until docker exec spectra-check-pg pg_isready -U postgres -d chk -q; do n=$((n+1)); [ $n -lt 60 ] || { echo 'ERROR: postgres never became ready'; docker logs spectra-check-pg; exit 1; }; sleep 1; done",
-    "docker exec spectra-check-pg apk add --no-cache nodejs",
+    "docker exec spectra-check-pg apk add --no-cache nodejs npm",
+
+    # KNOWN-VULNERABILITY GATE for what ships. npm audit checks the lockfile
+    # against the npm advisory database; --omit=dev because only runtime
+    # dependencies reach the image (ESLint and the type packages never do), and
+    # --audit-level=high so a low-severity advisory with no fix does not stop
+    # every deploy. Read-only: it reads package-lock.json, installs nothing.
+    # (Security scan, 30 Nov 2026: nothing checked dependencies before deploy.)
+    "docker exec -w /src spectra-check-pg npm audit --omit=dev --audit-level=high",
 
     # Structural assertions first: they need no database, so if the shape of
     # the code is wrong that is what the log says, rather than a planner error.
