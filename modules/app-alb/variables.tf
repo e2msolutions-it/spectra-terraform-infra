@@ -35,13 +35,13 @@ variable "certificate_arn" {
 variable "ssl_policy" {
   description = "TLS 1.2+ (with TLS 1.3 support). Do not weaken this."
   type        = string
-  default     = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  default     = "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
 }
 
 variable "enable_deletion_protection" {
   description = "Guards the shared ALB against accidental destroy."
   type        = bool
-  default     = false
+  default     = true
 }
 
 # ---- Apex / www redirect to the marketing site ----

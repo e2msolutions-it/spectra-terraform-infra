@@ -272,18 +272,24 @@ cmd_enroll_secret() {
   secret="$(openssl rand -hex 32)"
   hash="$(printf '%s' "$secret" | sha256sum | cut -d' ' -f1)"
 
-  # Rotation is a revoke + insert, NOT a delete: already-enrolled devices
-  # authenticate with their own keypair, so they are unaffected. Only new
-  # installs need the new MSI.
+  # ROTATION IS TWO STEPS, AND THIS IS ONLY THE FIRST: the new secret is ADDED
+  # and the old one stays valid. It used to revoke the old one here, on the
+  # belief that enrolled machines authenticate with their keypair alone - but
+  # the agent ENROLLS AGAIN, WITH THE SECRET IN ITS CONFIG, EVERY TIME ITS
+  # SERVICE STARTS. Revoking straight away would have left every machine still
+  # on the old MSI unable to come back after its next reboot: no error anyone
+  # sees, just a fleet going quiet one restart at a time.
+  #
+  # So: add the new secret, build and roll out the MSI that carries it, and only
+  # when no machine uses the old one any more, run revoke-old-secrets. The
+  # `uses` column (see enroll-secrets) is how you know: an old secret whose
+  # count has stopped growing is one nothing is using.
   psql "$BASE dbname=$db" -v ON_ERROR_STOP=1 -q -c "
-    BEGIN;
-    UPDATE agent_enrollment SET revoked_at = now()
-     WHERE org_id = '$id' AND kind = 'shared' AND revoked_at IS NULL;
     INSERT INTO agent_enrollment (org_id, token_hash, expires_at, kind, max_uses, label)
     VALUES ('$id', '$hash', now() + interval '10 years', 'shared', NULL,
-            'fleet secret issued $(date -u +%Y-%m-%dT%H:%MZ)');
-    COMMIT;"
-  log "$db: registered new fleet enrollment secret (previous shared secrets revoked)"
+            'fleet secret issued $(date -u +%Y-%m-%dT%H:%MZ)');"
+  log "$db: added a new fleet enrollment secret - the previous one STILL WORKS"
+  log "next: build + roll out the MSI, watch 'enroll-secrets $db', then 'revoke-old-secrets $db'"
 
   if [ -n "$arn" ]; then
     aws secretsmanager put-secret-value --region "$REGION" --secret-id "$arn" \
@@ -301,6 +307,48 @@ cmd_enroll_secret() {
   echo
   printf '\033[1;32m>>\033[0m enrollment secret (put this in the MSI config):\n\n    %s\n\n' "$secret"
   printf '   This is the last time it is printed. The database stores only its SHA-256.\n'
+}
+
+# The fleet secrets of one database: which are live, when issued, how often each
+# has been used. Run it twice a few hours apart during a rotation - the old
+# secret's `uses` stops growing once no machine enrols with it any more.
+cmd_enroll_secrets() {
+  local db="${1:?usage: enroll-secrets <database>}"
+  ensure_psql; discover
+  local id; id="$(org_id_for "$db" "$ORG_NAME")"
+  [ -n "$id" ] || die "no organization '$ORG_NAME' in $db"
+  psql "$BASE dbname=$db" -v ON_ERROR_STOP=1 -c "
+    SELECT label, uses,
+           to_char(created_at, 'YYYY-MM-DD HH24:MI') AS issued,
+           CASE WHEN revoked_at IS NOT NULL THEN 'revoked ' || to_char(revoked_at, 'YYYY-MM-DD')
+                WHEN expires_at <= now()    THEN 'expired'
+                ELSE 'LIVE' END AS state
+      FROM agent_enrollment
+     WHERE org_id = '$id' AND kind = 'shared'
+     ORDER BY created_at DESC;"
+}
+
+# Step two of a rotation: revoke every fleet secret EXCEPT the newest. Run it
+# only once every active machine carries the new MSI (Devices > Agent versions
+# in the portal, and 'enroll-secrets' showing the old secret's uses no longer
+# growing). A machine still on the old secret cannot re-enrol after this, and
+# stops reporting at its next restart until it gets the new MSI.
+cmd_revoke_old_secrets() {
+  local db="${1:?usage: revoke-old-secrets <database>}"
+  ensure_psql; discover
+  local id; id="$(org_id_for "$db" "$ORG_NAME")"
+  [ -n "$id" ] || die "no organization '$ORG_NAME' in $db"
+  local n
+  n="$(psql "$BASE dbname=$db" -v ON_ERROR_STOP=1 -tAq -c "
+    WITH newest AS (
+      SELECT id FROM agent_enrollment
+       WHERE org_id = '$id' AND kind = 'shared' AND revoked_at IS NULL
+       ORDER BY created_at DESC LIMIT 1)
+    UPDATE agent_enrollment SET revoked_at = now()
+     WHERE org_id = '$id' AND kind = 'shared' AND revoked_at IS NULL
+       AND id NOT IN (SELECT id FROM newest)
+    RETURNING 1;" | grep -c 1 || true)"
+  log "$db: revoked $n old fleet secret(s); the newest stays live"
 }
 
 cmd_portal_admin() {
@@ -442,6 +490,8 @@ case "${1:-}" in
   publish) shift; cmd_publish "$@" ;;
   seed)          shift; cmd_seed          "$@" ;;
   enroll-secret) shift; cmd_enroll_secret "$@" ;;
+  enroll-secrets) shift; cmd_enroll_secrets "$@" ;;
+  revoke-old-secrets) shift; cmd_revoke_old_secrets "$@" ;;
   allowlist)     shift; cmd_allowlist     "$@" ;;
   portal-admin)  shift; cmd_portal_admin  "$@" ;;
   *) cat <<EOF
@@ -456,7 +506,9 @@ Spectra DB helper
 Seeding (run once per environment, in this order):
   ./spectra-db.sh seed <database>                     ensure the organization row
   ./spectra-db.sh allowlist <database> <file.csv>     import machines + employees
-  ./spectra-db.sh enroll-secret <database> [arn]      issue/rotate the fleet secret
+  ./spectra-db.sh enroll-secret <database> [arn]      add a new fleet secret (old one stays valid)
+  ./spectra-db.sh enroll-secrets <database>           list fleet secrets and how often each is used
+  ./spectra-db.sh revoke-old-secrets <database>       after rollout: revoke all but the newest
   ./spectra-db.sh portal-admin <database> <email>     create the first portal admin
 
   CSV header: hostname,email,full_name[,employee_code][,team][,note]

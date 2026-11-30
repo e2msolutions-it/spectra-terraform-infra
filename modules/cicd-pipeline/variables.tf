@@ -64,7 +64,7 @@ variable "compute_type" {
 variable "build_image" {
   description = "aarch64 CodeBuild image - must be ARM to produce arm64 images natively."
   type        = string
-  default     = "aws/codebuild/amazonlinux2-aarch64-standard:3.0"
+  default     = "aws/codebuild/amazonlinux-aarch64-standard:4.0"
 }
 
 # ---- Checks that run BEFORE anything is built ----
