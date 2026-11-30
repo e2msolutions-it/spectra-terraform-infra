@@ -7,7 +7,7 @@ defaults. Changing any rule here requires an explicit decision.
 ## Non-negotiables
 
 - **Terraform `required_version` = `>= 1.5.7`** in every root's `versions.tf`. Never `>= 1.6.0`, never bump.
-- **AWS provider** `version = "~> 5.60"`, `source = "hashicorp/aws"`. Don't change pins (lockfile may resolve to a 5.x patch — fine).
+- **AWS provider** `version = "~> 6.71"`, `source = "hashicorp/aws"`. Don't change pins (lockfile may resolve to a 5.x patch — fine).
 - **Region = `us-east-1`** everywhere (variable defaults + every `terraform.tfvars`).
 - **No tarballs** for delivery — edit files directly in the tree (git workflow).
 - Never sed/replace inside `.terraform/` (gitignored provider/module cache).
