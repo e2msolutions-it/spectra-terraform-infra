@@ -94,6 +94,10 @@ resource "aws_iam_role_policy" "task" {
 # access to people's screens. The worker still cannot see a single frame; it
 # also cannot read back, or even enumerate, what it has written.
 #
+# Since employee erasure (3 Dec 2026) it also has s3:DeleteObject on the
+# screenshots bucket - delete only, never read. See the EraseScreenshots
+# statement below.
+#
 # kms:GenerateDataKey comes with it because the vault is SSE-KMS and a PUT to
 # an encrypted bucket fails without it. kms:Decrypt is deliberately NOT
 # granted, which is what keeps "cannot read back" true rather than merely
@@ -144,6 +148,19 @@ data "aws_iam_policy_document" "worker" {
       actions   = ["kms:GenerateDataKey"]
       resources = [var.kms_key_arn]
     }
+  }
+
+  # EMPLOYEE ERASURE (3 Dec 2026, agent-api internal/erase). When an admin
+  # deletes a deactivated employee in the portal, the worker removes that
+  # person's screenshot images. DeleteObject is the ONLY action on this bucket:
+  # still no GetObject, no ListBucket and no kms:Decrypt, so the worker can
+  # remove a frame but never open one, and cannot enumerate the bucket - it
+  # only deletes keys it read from the person's screenshot rows. The bucket is
+  # not versioned, so a delete is final. Deleting needs no KMS permission.
+  statement {
+    sid       = "EraseScreenshots"
+    actions   = ["s3:DeleteObject"]
+    resources = ["${var.screenshots_bucket_arn}/*"]
   }
 }
 
